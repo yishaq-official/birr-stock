@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { UserMenu } from "@/app/_components/user-menu";
 
 export default function Header() {
   const navlinks = [
@@ -11,16 +12,16 @@ export default function Header() {
   ];
 
   return (
-    <header className="border-b border-gray-800 bg-gray-900/60 backdrop-blur px-6 py-4 flex items-center justify-between">
+    <header className="border-b border-gray-800 bg-gray-900/60 backdrop-blur px-6 py-4 flex items-center justify-between gap-4">
       <div className="flex items-center gap-3">
-        <span className="text-xl font-bold bg-gradient-to-r from-blue-400 to-indigo-500 bg-clip-text text-transparent">
+        <Link href="/" className="text-xl font-bold bg-gradient-to-r from-blue-400 to-indigo-500 bg-clip-text text-transparent">
           BirrStock IMS
-        </span>
+        </Link>
         <span className="text-xs uppercase tracking-wider px-2 py-0.5 rounded bg-blue-950 text-blue-400 font-semibold border border-blue-800/50">
           Enterprise
         </span>
       </div>
-      <nav className="flex items-center gap-6">
+      <nav className="hidden lg:flex items-center gap-6">
         {navlinks.map((link) => (
           <Link
             key={link.name}
@@ -31,9 +32,12 @@ export default function Header() {
           </Link>
         ))}
       </nav>
-      <div className="flex items-center gap-2">
-        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-        <span className="text-xs text-gray-400">Ledger Live</span>
+      <div className="flex items-center gap-4">
+        <div className="hidden sm:flex items-center gap-2">
+          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+          <span className="text-xs text-gray-400">Ledger Live</span>
+        </div>
+        <UserMenu />
       </div>
     </header>
   );
