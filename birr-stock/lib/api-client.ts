@@ -160,6 +160,55 @@ export interface ReconciliationResultView {
   }>;
 }
 
+export type PoStatus =
+  | 'DRAFT'
+  | 'PENDING_APPROVAL'
+  | 'ISSUED'
+  | 'PARTIAL_RECEIVED'
+  | 'FULLY_RECEIVED'
+  | 'CLOSED';
+
+export interface PurchaseOrderLineView {
+  id: string;
+  poId: string;
+  variantId: string;
+  sku: string;
+  variantTitle: string;
+  weightGrams: number;
+  quantityOrdered: number;
+  quantityReceived: number;
+  quantityDamaged: number;
+  unitCostCents: number;
+  allocatedLandedCostPerUnitCents: number;
+  damageAttachments: Array<{
+    id: string;
+    photoUrl: string;
+    notes: string | null;
+    createdAt: string;
+  }>;
+}
+
+export interface PurchaseOrderView {
+  id: string;
+  poNumber: string;
+  vendorId: string;
+  vendorName: string;
+  warehouseId: string;
+  warehouseCode: string;
+  status: PoStatus;
+  totalCostCents: number;
+  expectedDate: string | null;
+  approvedBy: string | null;
+  notes: string | null;
+  lines: PurchaseOrderLineView[];
+  landedCosts: Array<{
+    id: string;
+    costType: 'FREIGHT' | 'CUSTOMS' | 'DUTIES' | 'INSURANCE';
+    amountCents: number;
+    allocationMethod: 'VALUE' | 'WEIGHT' | 'QUANTITY';
+  }>;
+}
+
 export async function apiClient<T>(
   endpoint: string,
   options: RequestInit = {}
@@ -300,6 +349,54 @@ export const api = {
         destinationBalance: InventoryBalanceView;
       };
     }>('/inventory/transfer', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Phase 4: Inbound Logistics & PO Receiving
+  listPurchaseOrders: (status?: PoStatus) =>
+    apiClient<{ data: PurchaseOrderView[]; total: number }>(
+      `/purchase-orders${status ? `?status=${encodeURIComponent(status)}` : ''}`
+    ),
+  transitionPoStatus: (poId: string, targetStatus: PoStatus) =>
+    apiClient<{ data: PurchaseOrderView }>(`/purchase-orders/${encodeURIComponent(poId)}/transition`, {
+      method: 'POST',
+      body: JSON.stringify({ targetStatus }),
+    }),
+  scanReceivePo: (payload: {
+    poId: string;
+    scannedBarcode: string;
+    quantityReceived: number;
+    damageFlag?: boolean;
+    damageNotes?: string;
+    damagePhotoUrl?: string;
+  }) =>
+    apiClient<{
+      data: {
+        po: PurchaseOrderView;
+        line: PurchaseOrderLineView;
+        binCode: string;
+        quarantined: boolean;
+      };
+    }>('/receiving/scan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  applyLandedCost: (
+    poId: string,
+    payload: {
+      costType: 'FREIGHT' | 'CUSTOMS' | 'DUTIES' | 'INSURANCE';
+      amountCents: number;
+      allocationMethod: 'VALUE' | 'WEIGHT' | 'QUANTITY';
+      notes?: string;
+    }
+  ) =>
+    apiClient<{
+      data: {
+        po: PurchaseOrderView;
+        allocations: Array<{ sku: string; addedPerUnitCents: number; newUnitCostCents: number }>;
+      };
+    }>(`/purchase-orders/${encodeURIComponent(poId)}/landed-costs`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
