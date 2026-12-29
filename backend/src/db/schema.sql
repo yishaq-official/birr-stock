@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS "session" (
     "updatedAt" TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
     "ipAddress" TEXT,
     "userAgent" TEXT,
-    "userId" TEXT NOT NULL REFERENCES "user"("id") ON DELETE CASCADE
+    "userId" TEXT NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+    "impersonatedBy" TEXT
 );
 
 CREATE TABLE IF NOT EXISTS "account" (
@@ -176,18 +177,34 @@ CREATE TABLE IF NOT EXISTS order_allocations (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 6. Audit Trail
+-- 6. Audit Trail (Immutable / Append-Only)
 CREATE TABLE IF NOT EXISTS system_audit_logs (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     actor_id TEXT REFERENCES "user"("id"),
     actor_email VARCHAR(255),
+    actor_role VARCHAR(32),
     action VARCHAR(64) NOT NULL,
     entity_type VARCHAR(64) NOT NULL,
     entity_id VARCHAR(64) NOT NULL,
+    previous_state JSONB,
+    new_state JSONB,
     diff_json JSONB,
     ip_address VARCHAR(45),
-    created_at TIMESTAMPTZ DEFAULT NOW()
+    user_agent TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
 );
+
+CREATE OR REPLACE FUNCTION prevent_audit_log_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION 'system_audit_logs is append-only; % operations are prohibited', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_audit_logs_immutable ON system_audit_logs;
+CREATE TRIGGER trg_audit_logs_immutable
+    BEFORE UPDATE OR DELETE ON system_audit_logs
+    FOR EACH ROW EXECUTE FUNCTION prevent_audit_log_mutation();
 
 -- Indexes for performance
 CREATE INDEX IF NOT EXISTS idx_barcodes_lookup ON product_barcodes(barcode);
@@ -196,4 +213,8 @@ CREATE INDEX IF NOT EXISTS idx_ledger_variant ON inventory_transactions(variant_
 CREATE INDEX IF NOT EXISTS idx_balances_lookup ON inventory_balances(variant_id, warehouse_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON sales_orders(status);
 CREATE INDEX IF NOT EXISTS idx_sessions_token ON "session"("token");
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON "session"("userId");
+CREATE INDEX IF NOT EXISTS idx_accounts_user_id ON "account"("userId");
 CREATE INDEX IF NOT EXISTS idx_users_email ON "user"("email");
+CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON system_audit_logs(entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON system_audit_logs(actor_id, created_at DESC);
