@@ -78,7 +78,9 @@ CREATE TABLE IF NOT EXISTS product_variants (
     height_mm INT DEFAULT 0,
     unit_cost_cents INT NOT NULL DEFAULT 0,
     is_bundle BOOLEAN DEFAULT FALSE,
-    created_at TIMESTAMPTZ DEFAULT NOW()
+    is_active BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS product_barcodes (
@@ -86,7 +88,8 @@ CREATE TABLE IF NOT EXISTS product_barcodes (
     variant_id UUID NOT NULL REFERENCES product_variants(id) ON DELETE CASCADE,
     barcode VARCHAR(64) UNIQUE NOT NULL,
     barcode_type VARCHAR(20) DEFAULT 'UPC',
-    is_primary BOOLEAN DEFAULT FALSE
+    is_primary BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS product_bundle_components (
@@ -94,7 +97,9 @@ CREATE TABLE IF NOT EXISTS product_bundle_components (
     bundle_variant_id UUID NOT NULL REFERENCES product_variants(id) ON DELETE CASCADE,
     component_variant_id UUID NOT NULL REFERENCES product_variants(id) ON DELETE RESTRICT,
     quantity_multiplier INT NOT NULL DEFAULT 1,
-    CONSTRAINT chk_qty_pos CHECK (quantity_multiplier > 0)
+    CONSTRAINT chk_qty_pos CHECK (quantity_multiplier > 0),
+    CONSTRAINT chk_no_self_bundle CHECK (bundle_variant_id <> component_variant_id),
+    CONSTRAINT uq_bundle_component UNIQUE (bundle_variant_id, component_variant_id)
 );
 
 -- 3. Warehouse Locations & Bins
@@ -103,7 +108,8 @@ CREATE TABLE IF NOT EXISTS warehouses (
     code VARCHAR(16) UNIQUE NOT NULL,
     name VARCHAR(128) NOT NULL,
     address JSONB NOT NULL,
-    is_active BOOLEAN DEFAULT TRUE
+    is_active BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS warehouse_bins (
@@ -117,7 +123,11 @@ CREATE TABLE IF NOT EXISTS warehouse_bins (
     is_pickable BOOLEAN DEFAULT TRUE,
     is_dock BOOLEAN DEFAULT FALSE,
     is_quarantine BOOLEAN DEFAULT FALSE,
-    pick_priority INT DEFAULT 100
+    is_damaged BOOLEAN DEFAULT FALSE,
+    temperature_controlled BOOLEAN DEFAULT FALSE,
+    max_weight_grams INT,
+    pick_priority INT DEFAULT 100,
+    created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 -- 4. Immutable Inventory Ledger & Materialized Balances

@@ -5,10 +5,26 @@ import { config } from './config/index.ts';
 import { HealthController } from './modules/health/health.controller.ts';
 import { AuthGuard, type SessionContext } from './modules/auth/auth.guard.ts';
 import { AuditService } from './modules/audit/audit.service.ts';
+import {
+  CatalogError,
+  CatalogService,
+  seedDefaultCatalog,
+  type BarcodeType,
+  type CreateProductInput,
+  type CreateVariantInput,
+} from './modules/catalog/catalog.service.ts';
+import {
+  WarehouseService,
+  seedDefaultWarehouse,
+  type BulkGenerateBinsInput,
+  type CreateWarehouseInput,
+} from './modules/warehouse/warehouse.service.ts';
 
 export interface AppServerOptions {
   authGuard?: AuthGuard;
   auditService?: AuditService;
+  catalogService?: CatalogService;
+  warehouseService?: WarehouseService;
 }
 
 function sendJson(res: http.ServerResponse, statusCode: number, body: unknown): void {
@@ -54,10 +70,23 @@ function mapAuthErrorStatus(error?: 'UNAUTHORIZED' | 'FORBIDDEN' | 'AUTH_SERVICE
   return 401;
 }
 
+function handleDomainError(res: http.ServerResponse, err: unknown): void {
+  if (err instanceof CatalogError) {
+    sendJson(res, err.statusCode, { error: err.code, message: err.message });
+    return;
+  }
+  sendJson(res, 500, {
+    error: 'InternalServerError',
+    message: err instanceof Error ? err.message : 'Unexpected server error',
+  });
+}
+
 export function createAppServer(options: AppServerOptions = {}): http.Server {
   const healthController = new HealthController();
   const authGuard = options.authGuard ?? new AuthGuard();
   const auditService = options.auditService ?? new AuditService();
+  const catalogService = options.catalogService ?? seedDefaultCatalog(new CatalogService());
+  const warehouseService = options.warehouseService ?? seedDefaultWarehouse(new WarehouseService());
 
   return http.createServer(async (req, res) => {
     // CORS Headers (credentials enabled for Better Auth HTTP-only cookies)
@@ -85,10 +114,10 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
     if (req.method === 'GET' && pathname === '/api/v1/system/info') {
       sendJson(res, 200, {
         name: 'BirrStock IMS API',
-        version: '0.1.0',
+        version: '0.2.0',
         nodeVersion: process.version,
         authProvider: 'better-auth',
-        modules: ['auth', 'audit', 'catalog', 'inventory', 'orders', 'receiving', 'rma', 'sync'],
+        modules: ['auth', 'audit', 'catalog', 'warehouse', 'inventory', 'orders', 'receiving', 'rma', 'sync'],
         uptime: process.uptime(),
       });
       return;
@@ -126,7 +155,7 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
       return;
     }
 
-    // Immutable Audit Log Endpoints (SUPER_ADMIN, OPERATIONS_ADMIN, INVENTORY_CONTROLLER)
+    // Immutable Audit Log Endpoints
     if (req.method === 'GET' && pathname === '/api/v1/audit-logs') {
       const authResult = await authGuard.requirePermission(cookieHeader, 'audit', 'read');
       if (!authResult.context) {
@@ -187,6 +216,319 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
         userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
       });
       sendJson(res, 201, { data: entry });
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 2: Product Master Data, Barcodes & Virtual Bundles (BOM)
+    // ------------------------------------------------------------------
+    if (req.method === 'GET' && pathname === '/api/v1/products') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      const result = catalogService.listProducts({
+        page: Number(url.searchParams.get('page') ?? '1'),
+        limit: Number(url.searchParams.get('limit') ?? '20'),
+        query: url.searchParams.get('q') ?? undefined,
+        category: url.searchParams.get('category') ?? undefined,
+        includeArchived: url.searchParams.get('includeArchived') === 'true',
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/v1/products') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'adjust');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = (await readJsonBody(req)) as unknown as CreateProductInput;
+        const product = catalogService.createProduct(body);
+        await auditService.record({
+          actor: authResult.context.user,
+          action: 'PRODUCT_CREATED',
+          entityType: 'product',
+          entityId: product.id,
+          newState: { title: product.title, category: product.category, variantCount: product.variants.length },
+          ipAddress: getClientIp(req),
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        sendJson(res, 201, { data: product });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    const productDetailMatch = pathname.match(/^\/api\/v1\/products\/([^/]+)$/);
+    if (productDetailMatch && req.method === 'GET') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      const product = catalogService.getProduct(decodeURIComponent(productDetailMatch[1]));
+      if (!product) {
+        sendJson(res, 404, { error: 'NOT_FOUND', message: 'Product not found.' });
+        return;
+      }
+      sendJson(res, 200, { data: product });
+      return;
+    }
+
+    if (productDetailMatch && req.method === 'DELETE') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'adjust');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const archived = catalogService.archiveProduct(decodeURIComponent(productDetailMatch[1]));
+        await auditService.record({
+          actor: authResult.context.user,
+          action: 'PRODUCT_ARCHIVED',
+          entityType: 'product',
+          entityId: archived.id,
+          previousState: { isActive: true },
+          newState: { isActive: false },
+          ipAddress: getClientIp(req),
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        sendJson(res, 200, { data: archived });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/v1/variants') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'adjust');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = (await readJsonBody(req)) as unknown as CreateVariantInput;
+        const variant = catalogService.createVariant(body);
+        await auditService.record({
+          actor: authResult.context.user,
+          action: 'VARIANT_CREATED',
+          entityType: 'product_variant',
+          entityId: variant.id,
+          newState: { sku: variant.sku, productId: variant.productId, isBundle: variant.isBundle },
+          ipAddress: getClientIp(req),
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        sendJson(res, 201, { data: variant });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    const variantDetailMatch = pathname.match(/^\/api\/v1\/variants\/([^/]+)$/);
+    if (variantDetailMatch && req.method === 'GET') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      const variant = catalogService.getVariant(decodeURIComponent(variantDetailMatch[1]));
+      if (!variant) {
+        sendJson(res, 404, { error: 'NOT_FOUND', message: 'Variant not found.' });
+        return;
+      }
+      sendJson(res, 200, { data: variant });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/v1/barcodes') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'adjust');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const record = catalogService.attachBarcode({
+          variantId: String(body.variantId ?? ''),
+          barcode: String(body.barcode ?? ''),
+          barcodeType: (body.barcodeType as BarcodeType | undefined) ?? 'UPC',
+          isPrimary: typeof body.isPrimary === 'boolean' ? body.isPrimary : undefined,
+        });
+        sendJson(res, 201, { data: record });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/v1/barcodes/lookup') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      const code = url.searchParams.get('code') ?? '';
+      if (!code.trim()) {
+        sendJson(res, 400, { error: 'VALIDATION_ERROR', message: 'Query parameter "code" is required.' });
+        return;
+      }
+      const lookup = catalogService.lookupByBarcode(code);
+      if (!lookup) {
+        sendJson(res, 404, { error: 'NOT_FOUND', message: `No variant found for barcode "${code}".` });
+        return;
+      }
+      sendJson(res, 200, { data: lookup });
+      return;
+    }
+
+    const bundleComponentMatch = pathname.match(/^\/api\/v1\/bundles\/([^/]+)\/components$/);
+    if (bundleComponentMatch && req.method === 'POST') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'adjust');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const record = catalogService.addBundleComponent({
+          bundleVariantId: decodeURIComponent(bundleComponentMatch[1]),
+          componentVariantId: String(body.componentVariantId ?? ''),
+          quantityMultiplier: Number(body.quantityMultiplier),
+        });
+        sendJson(res, 201, { data: record });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    const bundleAtpMatch = pathname.match(/^\/api\/v1\/bundles\/([^/]+)\/atp$/);
+    if (bundleAtpMatch && req.method === 'POST') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const stockMap = (body.componentAtp as Record<string, number> | undefined) ?? {};
+        const atp = catalogService.calculateBundleAtp(decodeURIComponent(bundleAtpMatch[1]), stockMap);
+        sendJson(res, 200, { bundleVariantId: decodeURIComponent(bundleAtpMatch[1]), atp });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 2: Warehouse Location Hierarchy & Bulk Bin Generation
+    // ------------------------------------------------------------------
+    if (req.method === 'GET' && pathname === '/api/v1/warehouses') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      const list = warehouseService.listWarehouses();
+      sendJson(res, 200, { data: list, total: list.length });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/v1/warehouses') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'settings', 'update');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = (await readJsonBody(req)) as unknown as CreateWarehouseInput;
+        const warehouse = warehouseService.createWarehouse(body);
+        sendJson(res, 201, { data: warehouse });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    const whTreeMatch = pathname.match(/^\/api\/v1\/warehouses\/([^/]+)\/tree$/);
+    if (whTreeMatch && req.method === 'GET') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const tree = warehouseService.getWarehouseTree(decodeURIComponent(whTreeMatch[1]));
+        sendJson(res, 200, { data: tree });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    const whBinsMatch = pathname.match(/^\/api\/v1\/warehouses\/([^/]+)\/bins$/);
+    if (whBinsMatch && req.method === 'GET') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const bins = warehouseService.listBins(decodeURIComponent(whBinsMatch[1]), {
+          zone: url.searchParams.get('zone') ?? undefined,
+          pickableOnly: url.searchParams.get('pickableOnly') === 'true',
+          search: url.searchParams.get('q') ?? undefined,
+        });
+        sendJson(res, 200, { data: bins, total: bins.length });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    const whBinsBulkMatch = pathname.match(/^\/api\/v1\/warehouses\/([^/]+)\/bins\/bulk$/);
+    if (whBinsBulkMatch && req.method === 'POST') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'settings', 'update');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = (await readJsonBody(req)) as Partial<BulkGenerateBinsInput>;
+        const result = warehouseService.generateBinsBulk({
+          warehouseId: decodeURIComponent(whBinsBulkMatch[1]),
+          zone: String(body.zone ?? ''),
+          aisleStart: Number(body.aisleStart ?? 1),
+          aisleEnd: Number(body.aisleEnd ?? 1),
+          racksPerAisle: Number(body.racksPerAisle ?? 1),
+          shelvesPerRack: Number(body.shelvesPerRack ?? 1),
+          binsPerShelf: Number(body.binsPerShelf ?? 1),
+          isPickable: body.isPickable,
+          isDock: body.isDock,
+          isQuarantine: body.isQuarantine,
+          isDamaged: body.isDamaged,
+          temperatureControlled: body.temperatureControlled,
+          maxWeightGrams: body.maxWeightGrams,
+        });
+        await auditService.record({
+          actor: authResult.context.user,
+          action: 'BINS_BULK_GENERATED',
+          entityType: 'warehouse',
+          entityId: decodeURIComponent(whBinsBulkMatch[1]),
+          newState: { zone: body.zone, created: result.created, skipped: result.skipped },
+          ipAddress: getClientIp(req),
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        sendJson(res, 201, { created: result.created, skipped: result.skipped });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
       return;
     }
 
