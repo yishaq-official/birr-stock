@@ -1,4 +1,6 @@
 import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { config } from './config/index.ts';
 import { HealthController } from './modules/health/health.controller.ts';
 import { AuthGuard, type SessionContext } from './modules/auth/auth.guard.ts';
@@ -198,8 +200,12 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
 
 export const server = createAppServer();
 
-// Run standalone when started directly
-if (process.env.NODE_ENV !== 'test') {
+// Run standalone only when executed directly
+const isMainModule =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule && process.env.NODE_ENV !== 'test') {
   server.listen(config.port, () => {
     console.log(`[BirrStock Backend] Server listening on http://localhost:${config.port}`);
     console.log(`[BirrStock Backend] Healthcheck at http://localhost:${config.port}/health`);

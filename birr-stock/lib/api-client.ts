@@ -24,6 +24,7 @@ export async function apiClient<T>(
 
   try {
     const response = await fetch(url, {
+      credentials: 'include',
       ...options,
       headers,
     });
