@@ -234,7 +234,7 @@ export class WarehouseService {
       .filter((b) => (!zoneFilter || b.zone === zoneFilter || b.zone === `Z${zoneFilter}`))
       .filter((b) => (!filter?.pickableOnly || (b.isPickable && !b.isQuarantine && !b.isDamaged)))
       .filter((b) => (!search || b.binCode.includes(search)))
-      .sort((a, b) => a.pickPriority - b.pickPriority)
+      .sort((a, b) => a.zone.localeCompare(b.zone) || a.pickPriority - b.pickPriority)
       .map((b) => ({ ...b }));
   }
 

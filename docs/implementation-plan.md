@@ -81,28 +81,26 @@ flowchart LR
 **Goal:** Build the complete catalog hierarchy (Products, Variants, Barcodes, Bundles) and physical warehouse location modeling.
 
 ### Micro-Tasks:
-* [ ] **2.1 Product & Variant Schema & Endpoints:**
-  * Implement `products` and `product_variants` tables.
-  * Build CRUD endpoints: `GET /api/v1/products`, `POST /api/v1/products`, `POST /api/v1/variants`.
-  * Include physical dimensions: `weight_grams`, `length_mm`, `width_mm`, `height_mm`.
-  * *Verification:* Postman/curl script creating a parent product with 3 variants (Small, Medium, Large).
-* [ ] **2.2 Multi-Barcode Registry:**
-  * Create `product_barcodes` table supporting UPC, EAN, and internal Code-128 strings.
-  * Implement barcode lookup endpoint `GET /api/v1/barcodes/lookup?code=...` with sub-15ms index response time.
-  * *Verification:* Ensure scanning any of 3 distinct barcodes maps back to the single correct `variant_id`.
-* [ ] **2.3 Virtual Bundles & Bill of Materials (BOM):**
-  * Create `product_bundle_components` mapping table.
-  * Add validation logic ensuring a bundle cannot contain itself (prevent circular dependencies).
-  * Build calculation helper returning dynamic bundle ATP based on component stock levels.
-  * *Verification:* Unit test verifying bundle stock = $\min(\text{Component A}/2, \text{Component B}/1)$.
-* [ ] **2.4 Warehouse Location Hierarchy:**
-  * Create `warehouses` and `warehouse_bins` tables (`warehouse_id`, `zone`, `aisle`, `rack`, `shelf`, `bin_code`, `is_pickable`).
-  * Build bulk location generation script (e.g., generate 500 bin codes for Zone A in standard coordinate format).
-  * *Verification:* Run seed script generating Zone A aisles 01-10 with barcodes; verify query indices.
-* [ ] **2.5 Next.js Catalog & Location Management UI:**
-  * Build product catalog table with pagination, search by SKU/barcode, and variant detail modal.
-  * Build interactive warehouse location tree viewer.
-  * *Verification:* Associate can search a product by typing or scanning a barcode in the UI search bar.
+* [x] **2.1 Product & Variant Schema & Endpoints:**
+  * Enhanced `products` and `product_variants` tables in `backend/src/db/schema.sql` with `is_active` soft-archive flag and physical dimensions (`weight_grams`, `length_mm`, `width_mm`, `height_mm`).
+  * Implemented `CatalogService` (`backend/src/modules/catalog/catalog.service.ts`) and REST endpoints: `GET /api/v1/products`, `GET /api/v1/products/:id`, `POST /api/v1/products`, `DELETE /api/v1/products/:id` (soft-archive), `POST /api/v1/variants`, `GET /api/v1/variants/:id`.
+  * *Verification:* Automated test creates a parent product with 3 variants (Small, Medium, Large), checks DIM weight, rejects duplicate SKU (409), and soft-archives the product.
+* [x] **2.2 Multi-Barcode Registry:**
+  * Enhanced `product_barcodes` table and built O(1) barcode index supporting `UPC`, `EAN`, `CODE128`, and `QR`.
+  * Implemented `POST /api/v1/barcodes` and `GET /api/v1/barcodes/lookup?code=...`.
+  * *Verification:* Automated test maps 3 distinct barcodes (UPC, EAN, CODE128) to the same `variantId` in under 15ms.
+* [x] **2.3 Virtual Bundles & Bill of Materials (BOM):**
+  * Added `chk_no_self_bundle` and `uq_bundle_component` constraints on `product_bundle_components`.
+  * Implemented DFS cycle detection rejecting direct self-reference and transitive circular dependencies, plus recursive `calculateBundleAtp()` and endpoints (`POST /api/v1/bundles/:id/components`, `POST /api/v1/bundles/:id/atp`).
+  * *Verification:* Automated test blocks direct and transitive cycles and verifies bundle ATP = $\min(\lfloor A/2 \rfloor, \lfloor B/1 \rfloor) = 3$.
+* [x] **2.4 Warehouse Location Hierarchy:**
+  * Enhanced `warehouse_bins` with `is_damaged`, `temperature_controlled`, and `max_weight_grams`.
+  * Implemented `WarehouseService` (`backend/src/modules/warehouse/warehouse.service.ts`), S-shape bulk generator, REST routes (`/api/v1/warehouses`, `/tree`, `/bins`, `/bins/bulk`), and standalone `backend/src/db/seed-bins.ts` (supports `--sql`).
+  * *Verification:* `seed-bins.ts` generates 508 bins (500 pickable Zone A bins across aisles 01–10 plus Dock and QC) in S-shape coordinate order.
+* [x] **2.5 Next.js Catalog & Location Management UI:**
+  * Extended `birr-stock/lib/api-client.ts` with typed Phase 2 endpoints.
+  * Built `/inventory` workspace (`catalog-browser.tsx`, `variant-detail-modal.tsx`, `warehouse-tree.tsx`) with paginated search, Enter-key barcode scan lookup, barcode attachment, BOM component display, and collapsible 6-level warehouse bin tree.
+  * *Verification:* `tsc --noEmit`, ESLint, and Next.js 16 build succeed cleanly with `○ /inventory`.
 
 ---
 
@@ -323,7 +321,7 @@ During implementation, use this sprint-by-sprint status board:
 |---|---|:---:|:---:|---|
 | **Phase 0** | Project Scaffolding & CI/CD | `Completed` | Week 1 | Lead Architect |
 | **Phase 1** | Identity, Auth & RBAC | `Completed` | Week 2 | Security Engineer |
-| **Phase 2** | Master Data & Warehouse Layout | `Planned` | Week 3 | Data Architect |
+| **Phase 2** | Master Data & Warehouse Layout | `Completed` | Week 3 | Data Architect |
 | **Phase 3** | Immutable Ledger & Balances | `Planned` | Week 4 | Backend Lead |
 | **Phase 4** | Inbound Logistics & PO Receiving | `Planned` | Week 5 | Ops Lead |
 | **Phase 5** | Order Ingestion & Allocation Engine | `Planned` | Week 6 | Backend Lead |
