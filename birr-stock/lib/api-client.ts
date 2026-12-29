@@ -103,6 +103,63 @@ export interface WarehouseTreeView {
   }>;
 }
 
+export type LedgerReasonCode =
+  | 'PO_RECEIPT'
+  | 'BIN_TRANSFER'
+  | 'ORDER_PICK'
+  | 'CYCLE_COUNT_ADJUST'
+  | 'RMA_RESTOCK'
+  | 'SCRAP_WRITEOFF'
+  | 'MANUAL_ADJUST';
+
+export interface InventoryBalanceView {
+  id: string;
+  variantId: string;
+  warehouseId: string;
+  binId: string;
+  quantityOnHand: number;
+  quantityReserved: number;
+  availableToPromise: number;
+  updatedAt: string;
+  sku?: string;
+  variantTitle?: string;
+  binCode?: string;
+  warehouseCode?: string;
+}
+
+export interface InventoryTransactionView {
+  id: string;
+  variantId: string;
+  warehouseId: string;
+  binId: string;
+  sourceBinId: string | null;
+  destinationBinId: string | null;
+  deltaQuantity: number;
+  reasonCode: LedgerReasonCode;
+  referenceType: string | null;
+  referenceId: string | null;
+  performedBy: string;
+  notes: string | null;
+  createdAt: string;
+  sku?: string;
+  binCode?: string;
+  sourceBinCode?: string | null;
+  destinationBinCode?: string | null;
+}
+
+export interface ReconciliationResultView {
+  balanced: boolean;
+  checkedBuckets: number;
+  totalTransactions: number;
+  mismatches: Array<{
+    variantId: string;
+    binId: string;
+    ledgerSum: number;
+    materializedOnHand: number;
+    delta: number;
+  }>;
+}
+
 export async function apiClient<T>(
   endpoint: string,
   options: RequestInit = {}
@@ -189,4 +246,61 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+
+  // Phase 3: Immutable Inventory Ledger & Transfers
+  listBalances: (params?: { q?: string; warehouseId?: string; variantId?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.q) sp.set('q', params.q);
+    if (params?.warehouseId) sp.set('warehouseId', params.warehouseId);
+    if (params?.variantId) sp.set('variantId', params.variantId);
+    const qs = sp.toString();
+    return apiClient<{ data: InventoryBalanceView[]; total: number }>(
+      `/inventory/balances${qs ? `?${qs}` : ''}`
+    );
+  },
+  listTransactions: (params?: { limit?: number; reasonCode?: LedgerReasonCode; variantId?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.limit) sp.set('limit', String(params.limit));
+    if (params?.reasonCode) sp.set('reasonCode', params.reasonCode);
+    if (params?.variantId) sp.set('variantId', params.variantId);
+    const qs = sp.toString();
+    return apiClient<{ data: InventoryTransactionView[]; total: number }>(
+      `/inventory/transactions${qs ? `?${qs}` : ''}`
+    );
+  },
+  reconcileInventory: () =>
+    apiClient<{ data: ReconciliationResultView }>('/inventory/reconcile'),
+  adjustStock: (payload: {
+    variantId: string;
+    warehouseId: string;
+    binId: string;
+    deltaQuantity: number;
+    reasonCode: LedgerReasonCode;
+    notes: string;
+    referenceId?: string;
+  }) =>
+    apiClient<{ data?: { balance?: InventoryBalanceView }; status?: string; message?: string }>(
+      '/inventory/adjust',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  transferStock: (payload: {
+    variantId: string;
+    warehouseId: string;
+    sourceBinCode: string;
+    destinationBinCode: string;
+    quantity: number;
+    notes?: string;
+  }) =>
+    apiClient<{
+      data: {
+        sourceBalance: InventoryBalanceView;
+        destinationBalance: InventoryBalanceView;
+      };
+    }>('/inventory/transfer', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

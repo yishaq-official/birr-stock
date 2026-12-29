@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS inventory_transactions (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     variant_id UUID NOT NULL REFERENCES product_variants(id),
     warehouse_id UUID NOT NULL REFERENCES warehouses(id),
+    bin_id UUID NOT NULL REFERENCES warehouse_bins(id),
     source_bin_id UUID REFERENCES warehouse_bins(id),
     destination_bin_id UUID REFERENCES warehouse_bins(id),
     delta_quantity INT NOT NULL,
@@ -143,8 +144,35 @@ CREATE TABLE IF NOT EXISTS inventory_transactions (
     reference_id VARCHAR(64),
     performed_by TEXT REFERENCES "user"("id"),
     notes TEXT,
-    created_at TIMESTAMPTZ DEFAULT NOW()
+    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+    CONSTRAINT chk_delta_non_zero CHECK (delta_quantity <> 0),
+    CONSTRAINT chk_reason_code_valid CHECK (
+        reason_code IN (
+            'PO_RECEIPT',
+            'BIN_TRANSFER',
+            'ORDER_PICK',
+            'CYCLE_COUNT_ADJUST',
+            'RMA_RESTOCK',
+            'SCRAP_WRITEOFF',
+            'MANUAL_ADJUST'
+        )
+    ),
+    CONSTRAINT chk_bin_endpoint_present CHECK (
+        source_bin_id IS NOT NULL OR destination_bin_id IS NOT NULL
+    )
 );
+
+CREATE OR REPLACE FUNCTION prevent_ledger_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION 'inventory_transactions is append-only; % operations are prohibited', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_inventory_transactions_immutable ON inventory_transactions;
+CREATE TRIGGER trg_inventory_transactions_immutable
+    BEFORE UPDATE OR DELETE ON inventory_transactions
+    FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();
 
 CREATE TABLE IF NOT EXISTS inventory_balances (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -155,7 +183,8 @@ CREATE TABLE IF NOT EXISTS inventory_balances (
     quantity_reserved INT NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ DEFAULT NOW(),
     CONSTRAINT uq_variant_bin UNIQUE(variant_id, bin_id),
-    CONSTRAINT chk_balances_non_neg CHECK (quantity_on_hand >= 0 AND quantity_reserved >= 0)
+    CONSTRAINT chk_balances_non_neg CHECK (quantity_on_hand >= 0 AND quantity_reserved >= 0),
+    CONSTRAINT chk_reserved_lte_on_hand CHECK (quantity_reserved <= quantity_on_hand)
 );
 
 -- 5. Sales Orders & Allocations
@@ -220,6 +249,7 @@ CREATE TRIGGER trg_audit_logs_immutable
 CREATE INDEX IF NOT EXISTS idx_barcodes_lookup ON product_barcodes(barcode);
 CREATE INDEX IF NOT EXISTS idx_variants_sku ON product_variants(sku);
 CREATE INDEX IF NOT EXISTS idx_ledger_variant ON inventory_transactions(variant_id, warehouse_id);
+CREATE INDEX IF NOT EXISTS idx_ledger_variant_bin ON inventory_transactions(variant_id, bin_id);
 CREATE INDEX IF NOT EXISTS idx_balances_lookup ON inventory_balances(variant_id, warehouse_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON sales_orders(status);
 CREATE INDEX IF NOT EXISTS idx_sessions_token ON "session"("token");

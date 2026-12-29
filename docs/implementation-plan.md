@@ -108,22 +108,21 @@ flowchart LR
 **Goal:** Implement the financial-grade double-entry transaction ledger and balance snapshot engine.
 
 ### Micro-Tasks:
-* [ ] **3.1 Ledger Table & Transaction Types:**
-  * Create `inventory_transactions` table with mandatory fields: `variant_id`, `warehouse_id`, `source_bin_id`, `destination_bin_id`, `delta_quantity`, `reason_code`, `reference_id`, `performed_by`.
-  * Define strict enum for `reason_code` (`PO_RECEIPT`, `BIN_TRANSFER`, `ORDER_PICK`, `CYCLE_COUNT_ADJUST`, `RMA_RESTOCK`, `SCRAP_WRITEOFF`).
-  * *Verification:* Prevent manual updates/deletes using database triggers or permissions on the ledger table.
-* [ ] **3.2 Materialized Balance Sync & Reconciliation:**
-  * Create `inventory_balances` table (`variant_id`, `warehouse_id`, `bin_id`, `quantity_on_hand`, `quantity_reserved`).
-  * Build `LedgerService.recordMovement()`: Executes an atomic database transaction that appends a ledger row and updates `inventory_balances`.
-  * *Verification:* Execute 100 random debit/credit movements; compare `SUM(delta_quantity)` against `quantity_on_hand` to confirm exact match.
-* [ ] **3.3 Manual Inventory Adjustments with Reason Codes:**
-  * Implement `POST /api/v1/inventory/adjust` with mandatory reason code, reference note, and supervisor approval trigger.
-  * Build Next.js Stock Adjustment modal with real-time balance previews.
-  * *Verification:* Admin creates an adjustment (+5 units due to "Found in warehouse"); balance increments and audit log registers.
-* [ ] **3.4 Bin-to-Bin Stock Transfer API & UI:**
-  * Build endpoint `POST /api/v1/inventory/transfer` (moves stock from `source_bin` to `destination_bin`).
-  * Create mobile-friendly transfer screen: Scan Source Bin $\rightarrow$ Scan SKU $\rightarrow$ Enter Qty $\rightarrow$ Scan Target Bin.
-  * *Verification:* Complete a physical stock move on mobile; verify source bin decrements and target bin increments instantly.
+* [x] **3.1 Ledger Table & Transaction Types:**
+  * Enhanced `inventory_transactions` in `backend/src/db/schema.sql` with `bin_id`, strict `CHECK` enum for `reason_code` (`PO_RECEIPT`, `BIN_TRANSFER`, `ORDER_PICK`, `CYCLE_COUNT_ADJUST`, `RMA_RESTOCK`, `SCRAP_WRITEOFF`, `MANUAL_ADJUST`), `chk_delta_non_zero`, `chk_bin_endpoint_present`, and `trg_inventory_transactions_immutable` trigger blocking `UPDATE`/`DELETE`.
+  * *Verification:* Database trigger prevents mutations; in-memory ledger freezes every stored and returned transaction record.
+* [x] **3.2 Materialized Balance Sync & Reconciliation:**
+  * Added `chk_reserved_lte_on_hand` constraint on `inventory_balances` and `idx_ledger_variant_bin` index.
+  * Implemented `LedgerService` (`backend/src/modules/inventory/ledger.service.ts`) with atomic `recordMovement()` and `reconcileBalances()` comparing `SUM(delta_quantity)` per `(variantId, binId)` against materialized `quantityOnHand`.
+  * *Verification:* Automated test runs 100 deterministic random debit/credit/transfer movements and confirms `balanced: true` with 0 mismatches.
+* [x] **3.3 Manual Inventory Adjustments with Reason Codes:**
+  * Implemented `POST /api/v1/inventory/adjust` requiring `reasonCode` & `notes`, gating adjustments `> 50` units or `SCRAP_WRITEOFF` behind supervisor approval (`202 PENDING_APPROVAL`), and logging to `AuditService`.
+  * Built `StockAdjustmentModal` (`birr-stock/app/inventory/stock-adjustment-modal.tsx`) and `LedgerPanel` (`birr-stock/app/inventory/ledger-panel.tsx`) with live Before → After balance preview.
+  * *Verification:* Automated test verifies operator gets `403`, admin `+5` ("Found in warehouse") increments balance and writes `INVENTORY_ADJUSTED` audit log.
+* [x] **3.4 Bin-to-Bin Stock Transfer API & UI:**
+  * Implemented double-entry `POST /api/v1/inventory/transfer` accepting bin UUIDs or human-readable bin codes (debit leg + credit leg summing to 0).
+  * Built mobile-friendly 4-step scanner transfer screen at `/inventory/transfer` (`transfer-flow.tsx`).
+  * *Verification:* Automated test transfers 3 units between bins using bin codes and confirms source decrements, destination increments, and reconciliation stays balanced.
 
 ---
 
@@ -322,7 +321,7 @@ During implementation, use this sprint-by-sprint status board:
 | **Phase 0** | Project Scaffolding & CI/CD | `Completed` | Week 1 | Lead Architect |
 | **Phase 1** | Identity, Auth & RBAC | `Completed` | Week 2 | Security Engineer |
 | **Phase 2** | Master Data & Warehouse Layout | `Completed` | Week 3 | Data Architect |
-| **Phase 3** | Immutable Ledger & Balances | `Planned` | Week 4 | Backend Lead |
+| **Phase 3** | Immutable Ledger & Balances | `Completed` | Week 4 | Backend Lead |
 | **Phase 4** | Inbound Logistics & PO Receiving | `Planned` | Week 5 | Ops Lead |
 | **Phase 5** | Order Ingestion & Allocation Engine | `Planned` | Week 6 | Backend Lead |
 | **Phase 6** | Pick, Pack, Ship & Hardware | `Planned` | Weeks 7–8 | Warehouse Ops Lead |

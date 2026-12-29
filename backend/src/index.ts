@@ -19,12 +19,20 @@ import {
   type BulkGenerateBinsInput,
   type CreateWarehouseInput,
 } from './modules/warehouse/warehouse.service.ts';
+import {
+  LedgerError,
+  LedgerService,
+  seedDefaultInventory,
+  type LedgerReasonCode,
+} from './modules/inventory/ledger.service.ts';
+import { hasPermission } from './modules/auth/rbac.ts';
 
 export interface AppServerOptions {
   authGuard?: AuthGuard;
   auditService?: AuditService;
   catalogService?: CatalogService;
   warehouseService?: WarehouseService;
+  ledgerService?: LedgerService;
 }
 
 function sendJson(res: http.ServerResponse, statusCode: number, body: unknown): void {
@@ -71,7 +79,7 @@ function mapAuthErrorStatus(error?: 'UNAUTHORIZED' | 'FORBIDDEN' | 'AUTH_SERVICE
 }
 
 function handleDomainError(res: http.ServerResponse, err: unknown): void {
-  if (err instanceof CatalogError) {
+  if (err instanceof CatalogError || err instanceof LedgerError) {
     sendJson(res, err.statusCode, { error: err.code, message: err.message });
     return;
   }
@@ -87,6 +95,9 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
   const auditService = options.auditService ?? new AuditService();
   const catalogService = options.catalogService ?? seedDefaultCatalog(new CatalogService());
   const warehouseService = options.warehouseService ?? seedDefaultWarehouse(new WarehouseService());
+  const ledgerService =
+    options.ledgerService ??
+    seedDefaultInventory(new LedgerService({ catalogService, warehouseService }), catalogService, warehouseService);
 
   return http.createServer(async (req, res) => {
     // CORS Headers (credentials enabled for Better Auth HTTP-only cookies)
@@ -526,6 +537,152 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
           userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
         });
         sendJson(res, 201, { created: result.created, skipped: result.skipped });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 3: Immutable Inventory Ledger, Adjustments & Transfers
+    // ------------------------------------------------------------------
+    if (req.method === 'GET' && pathname === '/api/v1/inventory/balances') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      const balances = ledgerService.listBalances({
+        variantId: url.searchParams.get('variantId') ?? undefined,
+        warehouseId: url.searchParams.get('warehouseId') ?? undefined,
+        binId: url.searchParams.get('binId') ?? undefined,
+        search: url.searchParams.get('q') ?? undefined,
+      });
+      sendJson(res, 200, { data: balances, total: balances.length });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/v1/inventory/transactions') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      const transactions = ledgerService.listTransactions({
+        variantId: url.searchParams.get('variantId') ?? undefined,
+        binId: url.searchParams.get('binId') ?? undefined,
+        reasonCode: (url.searchParams.get('reasonCode') as LedgerReasonCode | null) ?? undefined,
+        limit: Number(url.searchParams.get('limit') ?? '100'),
+      });
+      sendJson(res, 200, { data: transactions, total: transactions.length });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/v1/inventory/reconcile') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      sendJson(res, 200, { data: ledgerService.reconcileBalances() });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/v1/inventory/adjust') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'adjust');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const actor = authResult.context.user;
+        const canApprove = hasPermission(actor.role, 'inventory', 'writeoff:approve');
+        const prevBalance = ledgerService.getBalance(String(body.variantId ?? ''), String(body.binId ?? ''));
+
+        const result = ledgerService.adjustStock({
+          variantId: String(body.variantId ?? ''),
+          warehouseId: String(body.warehouseId ?? ''),
+          binId: String(body.binId ?? ''),
+          deltaQuantity: Number(body.deltaQuantity),
+          reasonCode: body.reasonCode as LedgerReasonCode,
+          referenceId: typeof body.referenceId === 'string' ? body.referenceId : null,
+          performedBy: actor.id,
+          notes: String(body.notes ?? ''),
+          hasSupervisorApproval: canApprove,
+        });
+
+        if (result.requiresApproval) {
+          sendJson(res, 202, { status: 'PENDING_APPROVAL', message: result.message });
+          return;
+        }
+
+        await auditService.record({
+          actor,
+          action: 'INVENTORY_ADJUSTED',
+          entityType: 'inventory_balance',
+          entityId: `${String(body.variantId)}::${String(body.binId)}`,
+          previousState: { quantityOnHand: prevBalance?.quantityOnHand ?? 0 },
+          newState: {
+            quantityOnHand: result.balance?.quantityOnHand ?? 0,
+            deltaQuantity: Number(body.deltaQuantity),
+            reasonCode: body.reasonCode,
+          },
+          ipAddress: getClientIp(req),
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+
+        sendJson(res, 201, { data: result });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/v1/inventory/transfer') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'inventory', 'transfer');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const actor = authResult.context.user;
+
+        // Allow callers to pass either bin UUIDs or human-readable bin codes
+        const rawSource = String(body.sourceBinId ?? body.sourceBinCode ?? '');
+        const rawDest = String(body.destinationBinId ?? body.destinationBinCode ?? '');
+        const resolvedSource = warehouseService.lookupBinByCode(rawSource)?.id ?? rawSource;
+        const resolvedDest = warehouseService.lookupBinByCode(rawDest)?.id ?? rawDest;
+
+        const result = ledgerService.transferStock({
+          variantId: String(body.variantId ?? ''),
+          warehouseId: String(body.warehouseId ?? ''),
+          sourceBinId: resolvedSource,
+          destinationBinId: resolvedDest,
+          quantity: Number(body.quantity),
+          referenceId: typeof body.referenceId === 'string' ? body.referenceId : null,
+          performedBy: actor.id,
+          notes: typeof body.notes === 'string' ? body.notes : null,
+        });
+
+        await auditService.record({
+          actor,
+          action: 'INVENTORY_TRANSFERRED',
+          entityType: 'inventory_transfer',
+          entityId: result.debitTransaction.referenceId ?? result.debitTransaction.id,
+          previousState: { sourceBinId: resolvedSource, destinationBinId: resolvedDest },
+          newState: {
+            variantId: String(body.variantId),
+            quantity: Number(body.quantity),
+            sourceOnHand: result.sourceBalance.quantityOnHand,
+            destinationOnHand: result.destinationBalance.quantityOnHand,
+          },
+          ipAddress: getClientIp(req),
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+
+        sendJson(res, 201, { data: result });
       } catch (err) {
         handleDomainError(res, err);
       }
