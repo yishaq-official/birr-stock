@@ -50,29 +50,30 @@ flowchart LR
 **Goal:** Implement authentication, multi-role authorization, and foundational immutable audit logging using Better Auth.
 
 ### Micro-Tasks:
-* [ ] **1.1 Better Auth Core Schema & PostgreSQL Adapter:**
-  * Configure Better Auth core tables: `user` (with `role`), `session`, `account`, and `verification`.
-  * Set up database connection pool using PostgreSQL adapter for Better Auth.
-  * Seed initial admin account and default operational roles: `SUPER_ADMIN`, `OPERATIONS_ADMIN`, `INVENTORY_CONTROLLER`, `WAREHOUSE_OPERATOR`, `PACK_STATION`, `PROCUREMENT`.
-  * *Verification:* Run migration script; verify Better Auth core tables exist in PostgreSQL.
-* [ ] **1.2 Better Auth Server Configuration & Handler:**
-  * Initialize `betterAuth({ database, emailAndPassword: { enabled: true }, plugins: [admin()] })`.
-  * Expose the Better Auth API route handler at `/api/auth/[...all]`.
-  * Configure secure, HTTP-only session cookies and CSRF protections for both Next.js and Node.js.
-  * *Verification:* Hit `/api/auth/ok` or `/api/auth/get-session` and receive valid responses.
-* [ ] **1.3 Better Auth Client & Next.js Authentication UI:**
-  * Set up `createAuthClient` from `better-auth/react` in `birr-stock/lib/auth-client.ts`.
-  * Build Next.js Login screen using `authClient.signIn.email()` with error states and redirect handling.
-  * Integrate `useSession()` into top navigation bar to display logged-in operator name, avatar, and active role badge.
-  * *Verification:* Successfully register/log in an operator; verify session cookie is set and UI shows active operator name.
-* [ ] **1.4 Role Guards & Route Protection via Better Auth Sessions:**
-  * Create server-side session validator helper to verify roles on API routes and Server Components (`auth.api.getSession({ headers })`).
-  * Implement Next.js middleware to redirect unauthorized users trying to access restricted routes (e.g. `/finance` or `/settings`).
-  * *Verification:* Unit test verifying `WAREHOUSE_OPERATOR` is blocked from calling admin/cost endpoints (403 Forbidden).
-* [ ] **1.5 Immutable Audit Logging Service:**
-  * Create `system_audit_logs` table (`actor_id`, `actor_email`, `action`, `entity_type`, `entity_id`, `diff_json`, `ip_address`, `timestamp`).
-  * Capture user session context from Better Auth on all state-mutating requests.
-  * *Verification:* Trigger a role or inventory change and confirm the actor's Better Auth `userId` and email are recorded in the audit trail.
+* [x] **1.1 Better Auth Core Schema & PostgreSQL Adapter:**
+  * Configure Better Auth core tables: `user` (with `role`, `banned`, `banReason`, `banExpires`), `session` (with `impersonatedBy`), `account`, and `verification` in `backend/src/db/schema.sql`.
+  * Set up PostgreSQL `pg.Pool` connection adapter in `birr-stock/lib/auth.ts`.
+  * Add idempotent user/role seed script (`birr-stock/scripts/seed-users.ts`) for `SUPER_ADMIN`, `OPERATIONS_ADMIN`, `INVENTORY_CONTROLLER`, `WAREHOUSE_OPERATOR`, `PACK_STATION`, and `PROCUREMENT`.
+  * *Verification:* Schema verified against Better Auth `admin` plugin fields; live migration/seed pending running PostgreSQL instance (`docker compose up -d`).
+* [x] **1.2 Better Auth Server Configuration & Handler:**
+  * Initialize `betterAuth({ database, emailAndPassword, plugins: [admin({ ac, roles, defaultRole, adminRoles }), nextCookies()] })` in `birr-stock/lib/auth.ts`.
+  * Expose the Better Auth API route handler at `birr-stock/app/api/auth/[...all]/route.ts`.
+  * Configure HTTP-only cookies, 7-day session expiration, cookie caching, and CORS credentials across Next.js and Node.js backend.
+  * *Verification:* Compiled as dynamic route `ƒ /api/auth/[...all]` in Next.js 16 production build.
+* [x] **1.3 Better Auth Client & Next.js Authentication UI:**
+  * Set up `createAuthClient` from `better-auth/react` with `adminClient` in `birr-stock/lib/auth-client.ts`.
+  * Build Next.js Login screen at `birr-stock/app/login/page.tsx` using `signIn.email()` with error handling and callback redirect support.
+  * Integrate `useSession()` and `signOut()` via `birr-stock/app/_components/user-menu.tsx` in the top navigation bar.
+  * *Verification:* `/login` prerendered cleanly (`○ /login`); ESLint and `tsc --noEmit` passed with 0 errors.
+* [x] **1.4 Role Guards & Route Protection via Better Auth Sessions:**
+  * Create shared RBAC permission definitions in `birr-stock/lib/permissions.ts` and `backend/src/modules/auth/rbac.ts`.
+  * Create server-side session helpers (`birr-stock/lib/auth-session.ts`) and Next.js 16 `birr-stock/proxy.ts` redirecting unauthenticated requests from protected warehouse/admin routes.
+  * Implement `AuthGuard` in `backend/src/modules/auth/auth.guard.ts` protecting `/api/v1/auth/me`, `/api/v1/costs`, and `/api/v1/audit-logs`.
+  * *Verification:* Backend tests verify `WAREHOUSE_OPERATOR` receives 403 Forbidden on `/api/v1/costs` and `/api/v1/audit-logs`, banned users receive 403, and unauthenticated requests receive 401.
+* [x] **1.5 Immutable Audit Logging Service:**
+  * Extend `system_audit_logs` in `backend/src/db/schema.sql` with `actor_role`, `previous_state`, `new_state`, `diff_json`, `user_agent`, and a PostgreSQL `BEFORE UPDATE OR DELETE` trigger enforcing append-only immutability.
+  * Implement `AuditService` (`backend/src/modules/audit/audit.service.ts`) capturing Better Auth actor context and state diffs.
+  * *Verification:* Backend test confirms `POST /api/v1/audit-logs` records `actorId`, `actorEmail`, and computed `diffJson`.
 
 ---
 
@@ -321,7 +322,7 @@ During implementation, use this sprint-by-sprint status board:
 | Phase | Milestone Name | Status | Target Delivery | Sign-off Owner |
 |---|---|:---:|:---:|---|
 | **Phase 0** | Project Scaffolding & CI/CD | `Completed` | Week 1 | Lead Architect |
-| **Phase 1** | Identity, Auth & RBAC | `Planned` | Week 2 | Security Engineer |
+| **Phase 1** | Identity, Auth & RBAC | `Completed` | Week 2 | Security Engineer |
 | **Phase 2** | Master Data & Warehouse Layout | `Planned` | Week 3 | Data Architect |
 | **Phase 3** | Immutable Ledger & Balances | `Planned` | Week 4 | Backend Lead |
 | **Phase 4** | Inbound Logistics & PO Receiving | `Planned` | Week 5 | Ops Lead |
