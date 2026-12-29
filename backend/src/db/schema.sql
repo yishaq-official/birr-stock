@@ -216,7 +216,75 @@ CREATE TABLE IF NOT EXISTS order_allocations (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 6. Audit Trail (Immutable / Append-Only)
+-- 6. Inbound Logistics: Vendors, Purchase Orders, Damage Proof & Landed Costs
+CREATE TABLE IF NOT EXISTS vendors (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    code VARCHAR(32) UNIQUE NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    contact_email VARCHAR(255),
+    lead_time_days INT NOT NULL DEFAULT 7,
+    is_active BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS purchase_orders (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    po_number VARCHAR(64) UNIQUE NOT NULL,
+    vendor_id UUID NOT NULL REFERENCES vendors(id) ON DELETE RESTRICT,
+    warehouse_id UUID NOT NULL REFERENCES warehouses(id),
+    status VARCHAR(32) NOT NULL DEFAULT 'DRAFT',
+    total_cost_cents INT NOT NULL DEFAULT 0,
+    expected_date DATE,
+    approved_by TEXT REFERENCES "user"("id"),
+    created_by TEXT REFERENCES "user"("id"),
+    notes TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT chk_po_status_valid CHECK (
+        status IN (
+            'DRAFT',
+            'PENDING_APPROVAL',
+            'ISSUED',
+            'PARTIAL_RECEIVED',
+            'FULLY_RECEIVED',
+            'CLOSED'
+        )
+    )
+);
+
+CREATE TABLE IF NOT EXISTS purchase_order_lines (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    po_id UUID NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+    variant_id UUID NOT NULL REFERENCES product_variants(id),
+    quantity_ordered INT NOT NULL,
+    quantity_received INT NOT NULL DEFAULT 0,
+    quantity_damaged INT NOT NULL DEFAULT 0,
+    unit_cost_cents INT NOT NULL DEFAULT 0,
+    CONSTRAINT chk_po_line_qty_pos CHECK (quantity_ordered > 0),
+    CONSTRAINT chk_po_line_recv_non_neg CHECK (quantity_received >= 0 AND quantity_damaged >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS po_damage_attachments (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    po_line_id UUID NOT NULL REFERENCES purchase_order_lines(id) ON DELETE CASCADE,
+    photo_url TEXT NOT NULL,
+    notes TEXT,
+    uploaded_by TEXT REFERENCES "user"("id"),
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS po_landed_costs (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    po_id UUID NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+    cost_type VARCHAR(32) NOT NULL, -- 'FREIGHT', 'CUSTOMS', 'DUTIES', 'INSURANCE'
+    amount_cents INT NOT NULL,
+    allocation_method VARCHAR(16) NOT NULL DEFAULT 'VALUE', -- 'VALUE' | 'WEIGHT' | 'QUANTITY'
+    notes TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT chk_landed_cost_pos CHECK (amount_cents > 0)
+);
+
+-- 7. Audit Trail (Immutable / Append-Only)
 CREATE TABLE IF NOT EXISTS system_audit_logs (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     actor_id TEXT REFERENCES "user"("id"),

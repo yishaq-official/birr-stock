@@ -25,6 +25,14 @@ import {
   seedDefaultInventory,
   type LedgerReasonCode,
 } from './modules/inventory/ledger.service.ts';
+import {
+  ReceivingError,
+  ReceivingService,
+  seedDefaultReceiving,
+  type AllocationMethod,
+  type LandedCostType,
+  type PoStatus,
+} from './modules/receiving/receiving.service.ts';
 import { hasPermission } from './modules/auth/rbac.ts';
 
 export interface AppServerOptions {
@@ -33,6 +41,7 @@ export interface AppServerOptions {
   catalogService?: CatalogService;
   warehouseService?: WarehouseService;
   ledgerService?: LedgerService;
+  receivingService?: ReceivingService;
 }
 
 function sendJson(res: http.ServerResponse, statusCode: number, body: unknown): void {
@@ -79,7 +88,7 @@ function mapAuthErrorStatus(error?: 'UNAUTHORIZED' | 'FORBIDDEN' | 'AUTH_SERVICE
 }
 
 function handleDomainError(res: http.ServerResponse, err: unknown): void {
-  if (err instanceof CatalogError || err instanceof LedgerError) {
+  if (err instanceof CatalogError || err instanceof LedgerError || err instanceof ReceivingError) {
     sendJson(res, err.statusCode, { error: err.code, message: err.message });
     return;
   }
@@ -98,6 +107,13 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
   const ledgerService =
     options.ledgerService ??
     seedDefaultInventory(new LedgerService({ catalogService, warehouseService }), catalogService, warehouseService);
+  const receivingService =
+    options.receivingService ??
+    seedDefaultReceiving(
+      new ReceivingService({ catalogService, warehouseService, ledgerService }),
+      catalogService,
+      warehouseService,
+    );
 
   return http.createServer(async (req, res) => {
     // CORS Headers (credentials enabled for Better Auth HTTP-only cookies)
@@ -683,6 +699,213 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
         });
 
         sendJson(res, 201, { data: result });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 4: Inbound Logistics, Vendors, Purchase Orders & Dock Receiving
+    // ------------------------------------------------------------------
+    if (req.method === 'GET' && pathname === '/api/v1/vendors') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'purchaseOrder', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      const vendors = receivingService.listVendors();
+      sendJson(res, 200, { data: vendors, total: vendors.length });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/v1/vendors') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'purchaseOrder', 'create');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const vendor = receivingService.createVendor({
+          code: String(body.code ?? ''),
+          name: String(body.name ?? ''),
+          contactEmail: typeof body.contactEmail === 'string' ? body.contactEmail : null,
+          leadTimeDays: typeof body.leadTimeDays === 'number' ? body.leadTimeDays : undefined,
+        });
+        sendJson(res, 201, { data: vendor });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/v1/purchase-orders') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'purchaseOrder', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      const status = url.searchParams.get('status') as PoStatus | null;
+      const orders = receivingService.listPurchaseOrders(status ?? undefined);
+      sendJson(res, 200, { data: orders, total: orders.length });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/v1/purchase-orders') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'purchaseOrder', 'create');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const po = receivingService.createPurchaseOrder({
+          vendorId: String(body.vendorId ?? ''),
+          warehouseId: String(body.warehouseId ?? ''),
+          expectedDate: typeof body.expectedDate === 'string' ? body.expectedDate : null,
+          notes: typeof body.notes === 'string' ? body.notes : null,
+          createdBy: authResult.context.user.id,
+          lines: Array.isArray(body.lines) ? (body.lines as Array<{ variantId: string; quantityOrdered: number; unitCostCents: number }>) : [],
+        });
+        await auditService.record({
+          actor: authResult.context.user,
+          action: 'PO_CREATED',
+          entityType: 'purchase_order',
+          entityId: po.id,
+          newState: { poNumber: po.poNumber, totalCostCents: po.totalCostCents, status: po.status },
+          ipAddress: getClientIp(req),
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        sendJson(res, 201, { data: po });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    const poDetailMatch = pathname.match(/^\/api\/v1\/purchase-orders\/([^/]+)$/);
+    if (poDetailMatch && req.method === 'GET') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'purchaseOrder', 'read');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      const po = receivingService.getPurchaseOrder(decodeURIComponent(poDetailMatch[1]));
+      if (!po) {
+        sendJson(res, 404, { error: 'NOT_FOUND', message: 'Purchase order not found.' });
+        return;
+      }
+      sendJson(res, 200, { data: po });
+      return;
+    }
+
+    const poTransitionMatch = pathname.match(/^\/api\/v1\/purchase-orders\/([^/]+)\/transition$/);
+    if (poTransitionMatch && req.method === 'POST') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'purchaseOrder', 'create');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const actor = authResult.context.user;
+        const canApprove = hasPermission(actor.role, 'purchaseOrder', 'approve');
+        const poId = decodeURIComponent(poTransitionMatch[1]);
+        const prev = receivingService.getPurchaseOrder(poId);
+        const updated = receivingService.transitionStatus(poId, body.targetStatus as PoStatus, {
+          id: actor.id,
+          canApprove,
+        });
+        await auditService.record({
+          actor,
+          action: 'PO_STATUS_CHANGED',
+          entityType: 'purchase_order',
+          entityId: updated.id,
+          previousState: { status: prev?.status ?? null },
+          newState: { status: updated.status },
+          ipAddress: getClientIp(req),
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        sendJson(res, 200, { data: updated });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    const poLandedCostMatch = pathname.match(/^\/api\/v1\/purchase-orders\/([^/]+)\/landed-costs$/);
+    if (poLandedCostMatch && req.method === 'POST') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'costs', 'update');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const result = receivingService.applyLandedCost({
+          poId: decodeURIComponent(poLandedCostMatch[1]),
+          costType: body.costType as LandedCostType,
+          amountCents: Number(body.amountCents),
+          allocationMethod: (body.allocationMethod as AllocationMethod) ?? 'QUANTITY',
+          notes: typeof body.notes === 'string' ? body.notes : null,
+        });
+        await auditService.record({
+          actor: authResult.context.user,
+          action: 'PO_LANDED_COST_APPLIED',
+          entityType: 'purchase_order',
+          entityId: result.po.id,
+          newState: { costType: body.costType, amountCents: body.amountCents, allocations: result.allocations },
+          ipAddress: getClientIp(req),
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        sendJson(res, 201, { data: result });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/v1/receiving/scan') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'purchaseOrder', 'receive');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const result = receivingService.scanReceive({
+          poId: String(body.poId ?? ''),
+          scannedBarcode: String(body.scannedBarcode ?? ''),
+          quantityReceived: Number(body.quantityReceived),
+          damageFlag: Boolean(body.damageFlag),
+          damageNotes: typeof body.damageNotes === 'string' ? body.damageNotes : null,
+          damagePhotoUrl: typeof body.damagePhotoUrl === 'string' ? body.damagePhotoUrl : null,
+          performedBy: authResult.context.user.id,
+        });
+        sendJson(res, 201, { data: result });
+      } catch (err) {
+        handleDomainError(res, err);
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/v1/receiving/damage-photo') {
+      const authResult = await authGuard.requirePermission(cookieHeader, 'purchaseOrder', 'receive');
+      if (!authResult.context) {
+        sendJson(res, mapAuthErrorStatus(authResult.error), { error: authResult.error, message: authResult.message });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const attachment = receivingService.attachDamagePhoto({
+          poId: String(body.poId ?? ''),
+          poLineId: String(body.poLineId ?? ''),
+          photoUrl: String(body.photoUrl ?? ''),
+          notes: typeof body.notes === 'string' ? body.notes : null,
+          uploadedBy: authResult.context.user.id,
+        });
+        sendJson(res, 201, { data: attachment });
       } catch (err) {
         handleDomainError(res, err);
       }

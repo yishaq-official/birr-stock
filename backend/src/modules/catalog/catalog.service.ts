@@ -467,6 +467,19 @@ export class CatalogService {
     return variant ? this.enrichVariant(variant) : null;
   }
 
+  updateVariantUnitCost(variantId: string, unitCostCents: number): EnrichedVariant {
+    const variant = this.variants.get(variantId);
+    if (!variant) {
+      throw new CatalogError('NOT_FOUND', `Variant ${variantId} not found.`, 404);
+    }
+    if (!Number.isFinite(unitCostCents) || unitCostCents < 0) {
+      throw new CatalogError('VALIDATION_ERROR', 'unitCostCents must be a non-negative number.', 400);
+    }
+    variant.unitCostCents = Math.round(unitCostCents);
+    variant.updatedAt = new Date().toISOString();
+    return this.enrichVariant(variant);
+  }
+
   /**
    * Soft-archive product (FR-101: active catalog records with ledger history are never hard-deleted).
    */
